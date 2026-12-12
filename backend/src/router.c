@@ -1,4 +1,5 @@
 #include "router.h"
+#include "analytics_repo.h"
 #include "kanban_repo.h"
 #include <cjson/cJSON.h>
 #include <errno.h>
@@ -231,18 +232,27 @@ static int list_leads(struct mg_connection *c, db_t *db,
   return status;
 }
 
-static int parse_stage_uri(const char *uri, char id[32]) {
+static int parse_lead_uri(const char *uri, char id[32], const char *suffix) {
   const char prefix[] = "/api/leads/";
+
   if (strncmp(uri, prefix, sizeof prefix - 1))
     return 0;
+
   const char *p = uri + sizeof prefix - 1;
+
   size_t n = strspn(p, "0123456789");
-  if (!n || n >= 32 || strcmp(p + n, "/stage"))
+
+  if (!n || n >= 32 || strcmp(p + n, suffix))
     return 0;
+
   memcpy(id, p, n);
+
   id[n] = '\0';
+
   errno = 0;
+
   uintmax_t value = strtoumax(id, NULL, 10);
+
   return !errno && value > 0 && value <= UINT64_C(9007199254740991);
 }
 
@@ -319,9 +329,88 @@ static int move_lead(struct mg_connection *c, db_t *db,
   return rc;
 }
 
+static int update_lead(struct mg_connection *c, db_t *db,
+                       const struct mg_request_info *req, const char *id) {
+  const char *role = mg_get_header(c, "X-User-Role");
+
+  if (!role || (strcmp(role, "manager") && strcmp(role, "head") &&
+                strcmp(role, "admin"))) {
+
+    return REPLY(c, 403, "Forbidden", "{\"error\":\"access denied\"}");
+  }
+
+  cJSON *json = NULL;
+
+  int parse = read_create_body(c, req, &json);
+
+  if (parse == 413) {
+    return REPLY(c, 413, "Payload Too Large", "{\"error\":\"body too large\"}");
+  }
+
+  if (parse != 0) {
+    return REPLY(c, 400, "Bad Request", "{\"error\":\"invalid JSON body\"}");
+  }
+
+  const char *name = json_string(json, "name");
+
+  const char *source = json_string(json, "source");
+
+  const char *owner_id = json_string(json, "owner_id");
+
+  if (!valid_lead_fields(name, source, owner_id)) {
+
+    cJSON_Delete(json);
+
+    return REPLY(c, 400, "Bad Request",
+                 "{\"error\":\"invalid name, source or owner_id\"}");
+  }
+
+  const cJSON *field = NULL;
+
+  cJSON_ArrayForEach(field, json) {
+    if (!field->string ||
+        (strcmp(field->string, "name") && strcmp(field->string, "source") &&
+         strcmp(field->string, "owner_id"))) {
+
+      cJSON_Delete(json);
+
+      return REPLY(c, 400, "Bad Request", "{\"error\":\"unsupported field\"}");
+    }
+  }
+
+  PGresult *result = NULL;
+
+  kanban_status_t status =
+      kanban_update(db, id, name, source, owner_id, &result);
+
+  cJSON_Delete(json);
+
+  if (status == KANBAN_NOT_FOUND) {
+    return REPLY(c, 404, "Not Found", "{\"error\":\"lead not found\"}");
+  }
+
+  if (status == KANBAN_INVALID) {
+    return REPLY(c, 400, "Bad Request",
+                 "{\"error\":\"invalid source, manager or text\"}");
+  }
+
+  if (status != KANBAN_OK) {
+    return REPLY(c, 500, "Internal Server Error",
+                 "{\"error\":\"lead update failed\"}");
+  }
+
+  int rc = REPLY(c, 200, "OK", PQgetvalue(result, 0, 0));
+
+  PQclear(result);
+
+  return rc;
+}
+
 static int leads(struct mg_connection *c, void *data) {
   db_t *db = data;
+
   const struct mg_request_info *req = mg_get_request_info(c);
+
   if (!strcmp(req->local_uri, "/api/leads") ||
       !strcmp(req->local_uri, "/leads")) {
 
@@ -335,16 +424,33 @@ static int leads(struct mg_connection *c, void *data) {
                      "{\"error\":\"method not allowed\"}",
                      "Allow: GET, POST\r\n");
   }
+
   char id[32];
-  if (parse_stage_uri(req->local_uri, id)) {
-    if (strcmp(req->request_method, "PATCH"))
+
+  if (parse_lead_uri(req->local_uri, id, "/stage")) {
+
+    if (strcmp(req->request_method, "PATCH")) {
       return send_json(c, 405, "Method Not Allowed",
                        "{\"error\":\"method not allowed\"}",
                        "Allow: PATCH\r\n");
+    }
+
     return move_lead(c, db, req, id);
   }
+
+  if (parse_lead_uri(req->local_uri, id, "")) {
+
+    if (strcmp(req->request_method, "PUT")) {
+      return send_json(c, 405, "Method Not Allowed",
+                       "{\"error\":\"method not allowed\"}", "Allow: PUT\r\n");
+    }
+
+    return update_lead(c, db, req, id);
+  }
+
   return REPLY(c, 404, "Not Found", "{\"error\":\"not found\"}");
 }
+
 static int dictionaries(struct mg_connection *c, void *data) {
   db_t *db = data;
 
@@ -381,6 +487,65 @@ static int dictionaries(struct mg_connection *c, void *data) {
   return status;
 }
 
+static int funnel(struct mg_connection *c, void *data) {
+  db_t *db = data;
+
+  const struct mg_request_info *req = mg_get_request_info(c);
+
+  if (strcmp(req->local_uri, "/api/reports/funnel")) {
+    return REPLY(c, 404, "Not Found", "{\"error\":\"not found\"}");
+  }
+
+  if (strcmp(req->request_method, "GET")) {
+    return send_json(c, 405, "Method Not Allowed",
+                     "{\"error\":\"method not allowed\"}", "Allow: GET\r\n");
+  }
+
+  char sb[128], mb[256], fb[16], tb[16];
+  const char *s, *m, *f, *t;
+
+  if (get_filter(req->query_string, "source", sb, sizeof sb, &s) ||
+
+      get_filter(req->query_string, "manager", mb, sizeof mb, &m) ||
+
+      get_filter(req->query_string, "dateFrom", fb, sizeof fb, &f) ||
+
+      get_filter(req->query_string, "dateTo", tb, sizeof tb, &t) ||
+
+      !date_shape(f) || !date_shape(t) || (f && t && strcmp(f, t) > 0)) {
+    return REPLY(c, 400, "Bad Request", "{\"error\":\"invalid filters\"}");
+  }
+
+  PGresult *r = analytics_funnel(db, s, m, f, t);
+
+  if (!r || PQresultStatus(r) != PGRES_TUPLES_OK || PQntuples(r) != 1) {
+
+    const char *state = r ? PQresultErrorField(r, PG_DIAG_SQLSTATE) : NULL;
+
+    int bad = state && (!strcmp(state, "22007") || !strcmp(state, "22008") ||
+                        !strcmp(state, "22021"));
+
+    if (!bad)
+      fprintf(stderr, "[DB] %s", PQerrorMessage(db->conn));
+
+    PQclear(r);
+
+    if (bad) {
+      return REPLY(c, 400, "Bad Request",
+                   "{\"error\":\"invalid filter value\"}");
+    }
+
+    return REPLY(c, 500, "Internal Server Error",
+                 "{\"error\":\"analytics query failed\"}");
+  }
+
+  int rc = REPLY(c, 200, "OK", PQgetvalue(r, 0, 0));
+
+  PQclear(r);
+
+  return rc;
+}
+
 void router_register(struct mg_context *ctx, db_t *db) {
   mg_set_request_handler(ctx, "/health", health, NULL);
   mg_set_request_handler(ctx, "/api/leads", leads, db);
@@ -388,4 +553,5 @@ void router_register(struct mg_context *ctx, db_t *db) {
   mg_set_request_handler(ctx, "/api/sources", dictionaries, db);
 
   mg_set_request_handler(ctx, "/api/managers", dictionaries, db);
+  mg_set_request_handler(ctx, "/api/reports/funnel", funnel, db);
 }
