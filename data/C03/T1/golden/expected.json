@@ -1,0 +1,218 @@
+{
+  "funnel": [
+    {
+      "stage": "new",
+      "count": 40,
+      "reached_count": 200,
+      "conversion_percent": 100.0,
+      "avg_duration_hours": 1.38
+    },
+    {
+      "stage": "qualified",
+      "count": 40,
+      "reached_count": 160,
+      "conversion_percent": 80.0,
+      "avg_duration_hours": 2.38
+    },
+    {
+      "stage": "proposal",
+      "count": 40,
+      "reached_count": 120,
+      "conversion_percent": 75.0,
+      "avg_duration_hours": 3.38
+    },
+    {
+      "stage": "won",
+      "count": 60,
+      "reached_count": 60,
+      "conversion_percent": 50.0,
+      "avg_duration_hours": null
+    },
+    {
+      "stage": "lost",
+      "count": 20,
+      "reached_count": 20,
+      "conversion_percent": 16.67,
+      "avg_duration_hours": null
+    }
+  ],
+  "sources": [
+    {
+      "source": "site",
+      "total": 67,
+      "qualified": 54,
+      "proposal": 40,
+      "won": 20,
+      "lost": 7,
+      "conversion_percent": 29.85
+    },
+    {
+      "source": "ads",
+      "total": 67,
+      "qualified": 53,
+      "proposal": 40,
+      "won": 20,
+      "lost": 7,
+      "conversion_percent": 29.85
+    },
+    {
+      "source": "call",
+      "total": 66,
+      "qualified": 53,
+      "proposal": 40,
+      "won": 20,
+      "lost": 6,
+      "conversion_percent": 30.3
+    }
+  ],
+  "filtered": {
+    "site": [
+      {
+        "stage": "new",
+        "count": 13,
+        "reached_count": 67,
+        "conversion_percent": 100.0,
+        "avg_duration_hours": 1.38
+      },
+      {
+        "stage": "qualified",
+        "count": 14,
+        "reached_count": 54,
+        "conversion_percent": 80.6,
+        "avg_duration_hours": 2.39
+      },
+      {
+        "stage": "proposal",
+        "count": 13,
+        "reached_count": 40,
+        "conversion_percent": 74.07,
+        "avg_duration_hours": 3.38
+      },
+      {
+        "stage": "won",
+        "count": 20,
+        "reached_count": 20,
+        "conversion_percent": 50.0,
+        "avg_duration_hours": null
+      },
+      {
+        "stage": "lost",
+        "count": 7,
+        "reached_count": 7,
+        "conversion_percent": 17.5,
+        "avg_duration_hours": null
+      }
+    ],
+    "ads": [
+      {
+        "stage": "new",
+        "count": 14,
+        "reached_count": 67,
+        "conversion_percent": 100.0,
+        "avg_duration_hours": 1.37
+      },
+      {
+        "stage": "qualified",
+        "count": 13,
+        "reached_count": 53,
+        "conversion_percent": 79.1,
+        "avg_duration_hours": 2.38
+      },
+      {
+        "stage": "proposal",
+        "count": 13,
+        "reached_count": 40,
+        "conversion_percent": 75.47,
+        "avg_duration_hours": 3.39
+      },
+      {
+        "stage": "won",
+        "count": 20,
+        "reached_count": 20,
+        "conversion_percent": 50.0,
+        "avg_duration_hours": null
+      },
+      {
+        "stage": "lost",
+        "count": 7,
+        "reached_count": 7,
+        "conversion_percent": 17.5,
+        "avg_duration_hours": null
+      }
+    ],
+    "call": [
+      {
+        "stage": "new",
+        "count": 13,
+        "reached_count": 66,
+        "conversion_percent": 100.0,
+        "avg_duration_hours": 1.37
+      },
+      {
+        "stage": "qualified",
+        "count": 13,
+        "reached_count": 53,
+        "conversion_percent": 80.3,
+        "avg_duration_hours": 2.36
+      },
+      {
+        "stage": "proposal",
+        "count": 14,
+        "reached_count": 40,
+        "conversion_percent": 75.47,
+        "avg_duration_hours": 3.36
+      },
+      {
+        "stage": "won",
+        "count": 20,
+        "reached_count": 20,
+        "conversion_percent": 50.0,
+        "avg_duration_hours": null
+      },
+      {
+        "stage": "lost",
+        "count": 6,
+        "reached_count": 6,
+        "conversion_percent": 15.0,
+        "avg_duration_hours": null
+      }
+    ]
+  },
+  "dateFrom": [
+    {
+      "stage": "new",
+      "count": 0,
+      "reached_count": 80,
+      "conversion_percent": 100.0,
+      "avg_duration_hours": 1.38
+    },
+    {
+      "stage": "qualified",
+      "count": 20,
+      "reached_count": 80,
+      "conversion_percent": 100.0,
+      "avg_duration_hours": 2.33
+    },
+    {
+      "stage": "proposal",
+      "count": 20,
+      "reached_count": 60,
+      "conversion_percent": 75.0,
+      "avg_duration_hours": 3.38
+    },
+    {
+      "stage": "won",
+      "count": 20,
+      "reached_count": 20,
+      "conversion_percent": 33.33,
+      "avg_duration_hours": null
+    },
+    {
+      "stage": "lost",
+      "count": 20,
+      "reached_count": 20,
+      "conversion_percent": 33.33,
+      "avg_duration_hours": null
+    }
+  ]
+}

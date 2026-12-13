@@ -1,24 +1,66 @@
-# Build
+# Native build artifacts
 build/
 bin/
 *.o
 *.a
 *.so
+*.so.*
+*.dll
+*.exe
+*.obj
+*.pdb
+*.out
 
-# Environment / secrets
+# Environment and secrets
 .env
+.env.*
+!.env.example
+
+# Frontend dependencies and builds
+node_modules/
+dist/
+.vite/
+coverage/
+/backend/public/*
 
 # Generated tooling
 compile_commands.json
 .cache/
+.clangd/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
 
 # Runtime
 *.log
 *.pid
+*.tmp
 
-# Generated exports
-data/export/
+# Local CSV tests and exports
+/*.csv
+/data/export/
 
-# OS/editor
+# 1C runtime and database dumps
+*.dt
+*.1CD
+*.1CL
+*.1CD.cfl
+*.1Cv8Log
+*.1Cv8Tmp
+
+# Local archives
+/*.zip
+/*.rar
+/*.7z
+
+# OS and editor files
 .DS_Store
 Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~

@@ -1,0 +1,6 @@
+stage,leads_cnt,conv_from_prev
+new,200,100.0
+qualified,160,80.0
+proposal,120,75.0
+won,60,50.0
+lost,20,16.67

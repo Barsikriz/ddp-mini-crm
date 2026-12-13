@@ -1,0 +1,19 @@
+* text=auto
+
+*.c text eol=lf
+*.h text eol=lf
+*.sql text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.csv text eol=lf
+*.md text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+
+Makefile text eol=lf
+.env.example text eol=lf
+
+*.cf binary
+*.dt binary
+*.png binary
+*.jpg binary

@@ -20,7 +20,7 @@ SERVER_SRC := backend/src/main.c \
               backend/src/kanban_repo.c \
               backend/src/analytics_repo.c \
               backend/src/db.c
-
+SERVER_SRC += backend/src/import_repo.c
 DB_TEST_SRC := backend/src/db_test.c $(COMMON_SRC)
 
 HEADERS := $(wildcard backend/include/*.h)

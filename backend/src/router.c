@@ -1,5 +1,6 @@
 #include "router.h"
 #include "analytics_repo.h"
+#include "import_repo.h"
 #include "kanban_repo.h"
 #include <cjson/cJSON.h>
 #include <errno.h>
@@ -165,9 +166,7 @@ static int create_lead(struct mg_connection *c, db_t *db,
 
   const char *owner_id = json_string(json, "owner_id");
 
-  if (!name || !*name || strlen(name) > 480 ||
-      name[strspn(name, " \t\r\n")] == '\0' || !source || !*source ||
-      strlen(source) > 127 || !valid_owner_id(owner_id)) {
+  if (!valid_lead_fields(name, source, owner_id)) {
 
     cJSON_Delete(json);
 
@@ -206,7 +205,10 @@ static int create_lead(struct mg_connection *c, db_t *db,
 static int list_leads(struct mg_connection *c, db_t *db,
                       const struct mg_request_info *req) {
   char sb[128], mb[256], fb[16], tb[16];
-  const char *s, *m, *f, *t;
+  const char *s = NULL;
+  const char *m = NULL;
+  const char *f = NULL;
+  const char *t = NULL;
   if (get_filter(req->query_string, "source", sb, sizeof sb, &s) ||
       get_filter(req->query_string, "manager", mb, sizeof mb, &m) ||
       get_filter(req->query_string, "dateFrom", fb, sizeof fb, &f) ||
@@ -487,12 +489,114 @@ static int dictionaries(struct mg_connection *c, void *data) {
   return status;
 }
 
-static int funnel(struct mg_connection *c, void *data) {
-  db_t *db = data;
+static int send_csv(struct mg_connection *c, PGresult *r,
+                    const char *filename) {
+  const size_t limit = 16u * 1024u * 1024u;
 
+  int rows = PQntuples(r);
+  int cols = PQnfields(r);
+
+  size_t capacity = 1;
+
+  for (int j = 0; j < cols; ++j) {
+    capacity += strlen(PQfname(r, j)) + 1;
+  }
+
+  for (int i = 0; i < rows; ++i) {
+    for (int j = 0; j < cols; ++j) {
+
+      size_t n = (size_t)PQgetlength(r, i, j);
+
+      if (capacity > limit - 3 || n > (limit - capacity - 3) / 2) {
+
+        return REPLY(c, 500, "Internal Server Error",
+                     "{\"error\":\"export too large\"}");
+      }
+
+      capacity += 2 * n + 3;
+    }
+  }
+
+  char *csv = malloc(capacity);
+
+  if (!csv) {
+    return REPLY(c, 500, "Internal Server Error",
+                 "{\"error\":\"allocation failed\"}");
+  }
+
+  char *p = csv;
+
+  /* CSV header */
+
+  for (int j = 0; j < cols; ++j) {
+
+    const char *name = PQfname(r, j);
+
+    size_t n = strlen(name);
+
+    memcpy(p, name, n);
+    p += n;
+
+    *p++ = j + 1 == cols ? '\n' : ',';
+  }
+
+  /* CSV rows */
+
+  for (int i = 0; i < rows; ++i) {
+    for (int j = 0; j < cols; ++j) {
+
+      if (!PQgetisnull(r, i, j)) {
+
+        const char *value = PQgetvalue(r, i, j);
+
+        *p++ = '"';
+
+        while (*value) {
+
+          if (*value == '"')
+            *p++ = '"';
+
+          *p++ = *value++;
+        }
+
+        *p++ = '"';
+      }
+
+      *p++ = j + 1 == cols ? '\n' : ',';
+    }
+  }
+
+  *p = '\0';
+
+  size_t length = (size_t)(p - csv);
+
+  mg_printf(c,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/csv; charset=utf-8\r\n"
+            "Content-Disposition: attachment; "
+            "filename=\"%s\"\r\n"
+            "Content-Length: %zu\r\n"
+            "Connection: close\r\n"
+            "\r\n",
+            filename, length);
+
+  mg_write(c, csv, length);
+
+  free(csv);
+
+  return 200;
+}
+
+static int reports(struct mg_connection *c, void *data) {
+  db_t *db = data;
   const struct mg_request_info *req = mg_get_request_info(c);
 
-  if (strcmp(req->local_uri, "/api/reports/funnel")) {
+  int is_funnel = !strcmp(req->local_uri, "/api/reports/funnel");
+  int is_sources = !strcmp(req->local_uri, "/api/reports/sources");
+  int is_export = !strcmp(req->local_uri, "/api/reports/export");
+  int is_snapshot = !strcmp(req->local_uri, "/api/1c/snapshot");
+
+  if (!is_funnel && !is_sources && !is_export && !is_snapshot) {
     return REPLY(c, 404, "Not Found", "{\"error\":\"not found\"}");
   }
 
@@ -502,31 +606,66 @@ static int funnel(struct mg_connection *c, void *data) {
   }
 
   char sb[128], mb[256], fb[16], tb[16];
-  const char *s, *m, *f, *t;
+  const char *s = NULL, *m = NULL, *f = NULL, *t = NULL;
 
   if (get_filter(req->query_string, "source", sb, sizeof sb, &s) ||
-
       get_filter(req->query_string, "manager", mb, sizeof mb, &m) ||
-
       get_filter(req->query_string, "dateFrom", fb, sizeof fb, &f) ||
-
       get_filter(req->query_string, "dateTo", tb, sizeof tb, &t) ||
-
       !date_shape(f) || !date_shape(t) || (f && t && strcmp(f, t) > 0)) {
     return REPLY(c, 400, "Bad Request", "{\"error\":\"invalid filters\"}");
   }
 
-  PGresult *r = analytics_funnel(db, s, m, f, t);
+  if (is_snapshot && (s || m || f || t)) {
+    return REPLY(c, 400, "Bad Request",
+                 "{\"error\":\"snapshot does not support filters\"}");
+  }
 
-  if (!r || PQresultStatus(r) != PGRES_TUPLES_OK || PQntuples(r) != 1) {
+  char format_buf[16];
+  const char *format = NULL;
+  int as_json = 0;
 
+  if (is_export) {
+    if (get_filter(req->query_string, "format", format_buf, sizeof format_buf,
+                   &format)) {
+      return REPLY(c, 400, "Bad Request",
+                   "{\"error\":\"invalid export format\"}");
+    }
+
+    if (format && !strcmp(format, "json")) {
+      as_json = 1;
+    } else if (format && strcmp(format, "csv")) {
+      return REPLY(c, 400, "Bad Request",
+                   "{\"error\":\"unsupported export format\"}");
+    }
+  }
+
+  PGresult *r = NULL;
+
+  if (is_funnel) {
+    r = analytics_funnel(db, s, m, f, t);
+  } else if (is_sources) {
+    r = analytics_sources(db, s, m, f, t);
+  } else if (is_export) {
+    r = analytics_export(db, s, m, f, t, as_json);
+  } else {
+    r = analytics_snapshot(db);
+  }
+
+  int csv_response = is_snapshot || (is_export && !as_json);
+
+  /* CSV may contain zero or more rows; JSON must contain one non-NULL cell. */
+  if (!r || PQresultStatus(r) != PGRES_TUPLES_OK ||
+      (csv_response && PQnfields(r) != (is_snapshot ? 13 : 4)) ||
+      (!csv_response &&
+       (PQntuples(r) != 1 || PQnfields(r) != 1 || PQgetisnull(r, 0, 0)))) {
     const char *state = r ? PQresultErrorField(r, PG_DIAG_SQLSTATE) : NULL;
-
     int bad = state && (!strcmp(state, "22007") || !strcmp(state, "22008") ||
                         !strcmp(state, "22021"));
 
     if (!bad)
-      fprintf(stderr, "[DB] %s", PQerrorMessage(db->conn));
+      fprintf(stderr, "[DB] Analytics query failed: %s\n",
+              r ? PQresultErrorMessage(r) : PQerrorMessage(db->conn));
 
     PQclear(r);
 
@@ -534,14 +673,217 @@ static int funnel(struct mg_connection *c, void *data) {
       return REPLY(c, 400, "Bad Request",
                    "{\"error\":\"invalid filter value\"}");
     }
-
     return REPLY(c, 500, "Internal Server Error",
                  "{\"error\":\"analytics query failed\"}");
   }
 
-  int rc = REPLY(c, 200, "OK", PQgetvalue(r, 0, 0));
+  int rc;
+  if (csv_response) {
+    rc = send_csv(c, r, is_snapshot ? "snapshot_1c.csv" : "funnel_report.csv");
+  } else {
+    rc = REPLY(c, 200, "OK", PQgetvalue(r, 0, 0));
+  }
 
   PQclear(r);
+  return rc;
+}
+
+#define IMPORT_LIMIT (2u * 1024u * 1024u)
+
+typedef struct {
+  char *data;
+  size_t size;
+  int seen;
+} upload_file_t;
+
+typedef struct {
+  upload_file_t files[2];
+  int active;
+  int error;
+} upload_t;
+
+static int upload_found(const char *key, const char *filename, char *path,
+                        size_t pathlen, void *user_data) {
+  (void)path;
+  (void)pathlen;
+
+  upload_t *u = user_data;
+
+  int index = -1;
+
+  if (!strcmp(key, "file"))
+    index = 0;
+  else if (!strcmp(key, "history"))
+    index = 1;
+
+  if (index < 0 || !filename || !*filename || u->files[index].seen) {
+
+    u->error = 400;
+    return MG_FORM_FIELD_STORAGE_ABORT;
+  }
+
+  u->active = index;
+  u->files[index].seen = 1;
+
+  return MG_FORM_FIELD_STORAGE_GET;
+}
+
+static int upload_get(const char *key, const char *value, size_t len,
+                      void *user_data) {
+  (void)key;
+
+  upload_t *u = user_data;
+
+  if (u->active < 0 || u->active > 1) {
+    u->error = 400;
+    return MG_FORM_FIELD_HANDLE_ABORT;
+  }
+
+  upload_file_t *f = &u->files[u->active];
+
+  if (len > IMPORT_LIMIT - f->size) {
+    u->error = 413;
+    return MG_FORM_FIELD_HANDLE_ABORT;
+  }
+
+  if (len && memchr(value, '\0', len)) {
+    u->error = 400;
+    return MG_FORM_FIELD_HANDLE_ABORT;
+  }
+
+  char *p = realloc(f->data, f->size + len + 1);
+
+  if (!p) {
+    u->error = 500;
+    return MG_FORM_FIELD_HANDLE_ABORT;
+  }
+
+  f->data = p;
+
+  if (len)
+    memcpy(f->data + f->size, value, len);
+
+  f->size += len;
+
+  f->data[f->size] = '\0';
+
+  return MG_FORM_FIELD_HANDLE_GET;
+}
+
+static int import_csv(struct mg_connection *c, void *data) {
+  db_t *db = data;
+
+  const struct mg_request_info *req = mg_get_request_info(c);
+
+  if (strcmp(req->local_uri, "/api/import")) {
+    return REPLY(c, 404, "Not Found", "{\"error\":\"not found\"}");
+  }
+
+  if (strcmp(req->request_method, "POST")) {
+    return send_json(c, 405, "Method Not Allowed",
+                     "{\"error\":\"method not allowed\"}", "Allow: POST\r\n");
+  }
+
+  const char *role = mg_get_header(c, "X-User-Role");
+
+  if (!role || strcmp(role, "admin")) {
+    return REPLY(c, 403, "Forbidden", "{\"error\":\"admin required\"}");
+  }
+
+  if (req->content_length <= 0) {
+    return REPLY(c, 400, "Bad Request", "{\"error\":\"upload required\"}");
+  }
+
+  if (req->content_length > IMPORT_LIMIT) {
+    return REPLY(c, 413, "Payload Too Large",
+                 "{\"error\":\"upload too large\"}");
+  }
+
+  const char *type = mg_get_header(c, "Content-Type");
+
+  if (!type || strncmp(type, "multipart/form-data;", 20)) {
+
+    return REPLY(c, 415, "Unsupported Media Type",
+                 "{\"error\":\"multipart required\"}");
+  }
+
+  upload_t upload = {.active = -1};
+
+  struct mg_form_data_handler handler = {.field_found = upload_found,
+                                         .field_get = upload_get,
+                                         .field_store = NULL,
+                                         .user_data = &upload};
+
+  int fields = mg_handle_form_request(c, &handler);
+
+  int rc;
+
+  if (upload.error == 413) {
+
+    rc = REPLY(c, 413, "Payload Too Large", "{\"error\":\"upload too large\"}");
+
+    goto cleanup;
+  }
+
+  if (upload.error == 500) {
+
+    rc = REPLY(c, 500, "Internal Server Error",
+               "{\"error\":\"allocation failed\"}");
+
+    goto cleanup;
+  }
+
+  if (fields < 0 || upload.error || !upload.files[0].size ||
+      (upload.files[1].seen && !upload.files[1].size)) {
+
+    rc = REPLY(c, 400, "Bad Request", "{\"error\":\"invalid upload\"}");
+
+    goto cleanup;
+  }
+
+  int accepted = 0;
+
+  import_status_t status =
+      import_dataset(db, upload.files[0].data, upload.files[1].data, &accepted);
+
+  if (status == IMPORT_INVALID) {
+
+    rc = REPLY(c, 400, "Bad Request", "{\"error\":\"invalid CSV dataset\"}");
+
+  } else if (status == IMPORT_CONFLICT) {
+
+    rc = REPLY(c, 409, "Conflict", "{\"error\":\"lead ID already exists\"}");
+
+  } else if (status == IMPORT_DUPLICATE) {
+
+    rc = REPLY(c, 200, "OK",
+               "{\"accepted_count\":0,"
+               "\"rejected_count\":0,"
+               "\"duplicate\":true}");
+
+  } else if (status == IMPORT_OK) {
+
+    char response[160];
+
+    snprintf(response, sizeof response,
+
+             "{\"accepted_count\":%d,"
+             "\"rejected_count\":0,"
+             "\"duplicate\":false}",
+
+             accepted);
+
+    rc = REPLY(c, 200, "OK", response);
+
+  } else {
+
+    rc =
+        REPLY(c, 500, "Internal Server Error", "{\"error\":\"import failed\"}");
+  }
+
+cleanup:
+  free(upload.files[0].data);
+  free(upload.files[1].data);
 
   return rc;
 }
@@ -553,5 +895,11 @@ void router_register(struct mg_context *ctx, db_t *db) {
   mg_set_request_handler(ctx, "/api/sources", dictionaries, db);
 
   mg_set_request_handler(ctx, "/api/managers", dictionaries, db);
-  mg_set_request_handler(ctx, "/api/reports/funnel", funnel, db);
+  mg_set_request_handler(ctx, "/api/reports/funnel", reports, db);
+
+  mg_set_request_handler(ctx, "/api/reports/sources", reports, db);
+  mg_set_request_handler(ctx, "/api/reports/export", reports, db);
+
+  mg_set_request_handler(ctx, "/api/1c/snapshot", reports, db);
+  mg_set_request_handler(ctx, "/api/import", import_csv, db);
 }
