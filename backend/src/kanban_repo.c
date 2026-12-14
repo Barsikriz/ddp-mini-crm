@@ -16,6 +16,13 @@ PGresult *kanban_list(db_t *db, const char *source, const char *manager,
       4, NULL, params, NULL, NULL, 0);
 }
 
+PGresult *kanban_get(db_t *db, const char *id) {
+  const char *params[] = {id};
+  return PQexecParams(db->conn,
+      "SELECT row_to_json(k)::text FROM kanban_leads k WHERE lead_id=$1::bigint",
+      1, NULL, params, NULL, NULL, 0);
+}
+
 static int command(PGconn *c, const char *sql) {
   PGresult *r = PQexec(c, sql);
   int ok = r && PQresultStatus(r) == PGRES_COMMAND_OK;

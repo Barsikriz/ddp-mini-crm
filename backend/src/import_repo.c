@@ -6,79 +6,29 @@
 #include <string.h>
 
 static const char validation_sql[] =
-
     "WITH ordered AS ("
-    "SELECT *, "
-    "LAG(stage) OVER w AS prev, "
-    "LEAD(stage) OVER w AS next_stage "
-    "FROM imp_history "
-    "WINDOW w AS ("
-    "PARTITION BY lead_id "
-    "ORDER BY ts, seq"
-    ")"
-    ") "
-
-    "SELECT EXISTS ("
-
-    /* Empty dataset */
-
-    "SELECT 1 WHERE NOT EXISTS ("
-    "SELECT 1 FROM imp_leads"
-    ") "
-
-    /* Unknown source, invalid ID or date */
-
-    "UNION ALL "
-
-    "SELECT 1 FROM imp_leads l "
-    "LEFT JOIN sources s ON s.code=l.source "
-    "WHERE s.code IS NULL "
-    "OR l.lead_id NOT BETWEEN 1 AND 9007199254740991 "
+    "SELECT *, LAG(stage) OVER w AS prev, LEAD(stage) OVER w AS next_stage "
+    "FROM imp_history WINDOW w AS (PARTITION BY lead_id ORDER BY ts, seq)"
+    "), errors AS ("
+    "SELECT 1 AS priority, 'Empty dataset'::text AS detail "
+    "WHERE NOT EXISTS (SELECT 1 FROM imp_leads) "
+    "UNION ALL SELECT 2, 'Unknown source or invalid ID/date: lead ' || l.lead_id "
+    "FROM imp_leads l LEFT JOIN sources s ON s.code=l.source "
+    "WHERE s.code IS NULL OR l.lead_id NOT BETWEEN 1 AND 9007199254740991 "
     "OR NOT isfinite(l.created_at) "
-
-    /* Missing history */
-
-    "UNION ALL "
-
-    "SELECT 1 FROM imp_leads l "
-    "WHERE NOT EXISTS ("
-    "SELECT 1 FROM imp_history h "
-    "WHERE h.lead_id=l.lead_id"
-    ") "
-
-    /* Invalid foreign key or timestamp */
-
-    "UNION ALL "
-
-    "SELECT 1 FROM ordered h "
-    "LEFT JOIN imp_leads l ON l.lead_id=h.lead_id "
-    "WHERE l.lead_id IS NULL "
-    "OR NOT isfinite(h.ts) "
-    "OR h.ts < l.created_at "
-
-    /* Invalid state transitions */
-
-    "UNION ALL "
-
-    "SELECT 1 FROM ordered "
-    "WHERE NOT ("
-    "(prev IS NULL AND stage='new') "
-    "OR (prev='new' AND stage='qualified') "
-    "OR (prev='qualified' AND stage='proposal') "
-    "OR (prev='proposal' AND "
-    "stage IN ('won','lost'))"
-    ") IS TRUE "
-
-    /* Final stage must match the lead */
-
-    "UNION ALL "
-
-    "SELECT 1 FROM ordered h "
-    "JOIN imp_leads l ON l.lead_id=h.lead_id "
-    "WHERE h.next_stage IS NULL "
-    "AND h.stage<>l.stage"
-
-    ")";
+    "UNION ALL SELECT 3, 'Missing history: lead ' || l.lead_id "
+    "FROM imp_leads l WHERE NOT EXISTS (SELECT 1 FROM imp_history h WHERE h.lead_id=l.lead_id) "
+    "UNION ALL SELECT 4, 'Unknown lead or invalid history timestamp: lead ' || h.lead_id "
+    "FROM ordered h LEFT JOIN imp_leads l ON l.lead_id=h.lead_id "
+    "WHERE l.lead_id IS NULL OR NOT isfinite(h.ts) OR h.ts < l.created_at "
+    "UNION ALL SELECT 5, 'Invalid stage sequence: lead ' || lead_id "
+    "FROM ordered WHERE NOT ((prev IS NULL AND stage='new') "
+    "OR (prev='new' AND stage='qualified') OR (prev='qualified' AND stage='proposal') "
+    "OR (prev='proposal' AND stage IN ('won','lost'))) IS TRUE "
+    "UNION ALL SELECT 6, 'Final stage mismatch: lead ' || l.lead_id "
+    "FROM ordered h JOIN imp_leads l ON l.lead_id=h.lead_id "
+    "WHERE h.next_stage IS NULL AND h.stage<>l.stage"
+    ") SELECT detail FROM errors ORDER BY priority, detail LIMIT 1";
 
 static int command(PGconn *c, const char *sql) {
   PGresult *r = PQexec(c, sql);
@@ -93,7 +43,8 @@ static int command(PGconn *c, const char *sql) {
   return ok;
 }
 
-static int copy_csv(PGconn *c, const char *sql, const char *csv) {
+static int copy_csv(PGconn *c, const char *sql, const char *csv,
+                    const char *filename, char detail[IMPORT_DETAIL_CAP]) {
   size_t len = strlen(csv);
 
   if (len > INT_MAX)
@@ -123,6 +74,17 @@ static int copy_csv(PGconn *c, const char *sql, const char *csv) {
 
     if (PQresultStatus(r) != PGRES_COMMAND_OK) {
       fprintf(stderr, "[COPY] %s", PQresultErrorMessage(r));
+      const char *state = PQresultErrorField(r, PG_DIAG_SQLSTATE);
+      const char *kind = "invalid CSV data";
+      if (state && !strcmp(state, "22P04")) kind = "CSV header or column count mismatch";
+      else if (state && !strcmp(state, "22007")) kind = "invalid timestamp";
+      else if (state && !strcmp(state, "22008")) kind = "timestamp out of range";
+      else if (state && !strcmp(state, "23505")) kind = "duplicate ID in file";
+      else if (state && !strcmp(state, "23514")) kind = "invalid stage";
+      else if (state && !strcmp(state, "23502")) kind = "missing required value";
+      else if (state && !strcmp(state, "22P02")) kind = "invalid field type";
+      snprintf(detail, IMPORT_DETAIL_CAP, "%s: %s (SQLSTATE %s)",
+               filename, kind, state ? state : "unknown");
       ok = 0;
     } else {
       completed = 1;
@@ -134,13 +96,15 @@ static int copy_csv(PGconn *c, const char *sql, const char *csv) {
   return ok && completed;
 }
 import_status_t import_dataset(db_t *db, const char *leads_csv,
-                               const char *history_csv, int *accepted) {
+                               const char *history_csv, int *accepted,
+                               char detail[IMPORT_DETAIL_CAP]) {
   PGconn *c = db->conn;
   PGresult *r = NULL;
 
   import_status_t status = IMPORT_ERROR;
 
   *accepted = 0;
+  snprintf(detail, IMPORT_DETAIL_CAP, "Import failed");
 
   if (!leads_csv || !*leads_csv)
     return IMPORT_INVALID;
@@ -236,7 +200,7 @@ import_status_t import_dataset(db_t *db, const char *leads_csv,
   if (!copy_csv(c,
                 "COPY imp_leads FROM STDIN "
                 "WITH (FORMAT CSV, HEADER MATCH)",
-                leads_csv)) {
+                leads_csv, "leads.csv", detail)) {
     status = IMPORT_INVALID;
     goto fail;
   }
@@ -247,7 +211,7 @@ import_status_t import_dataset(db_t *db, const char *leads_csv,
                   "COPY imp_history(lead_id,stage,ts) "
                   "FROM STDIN "
                   "WITH (FORMAT CSV, HEADER MATCH)",
-                  history_csv)) {
+                  history_csv, "lead_stages.csv", detail)) {
       status = IMPORT_INVALID;
       goto fail;
     }
@@ -282,10 +246,11 @@ import_status_t import_dataset(db_t *db, const char *leads_csv,
 
   r = PQexec(c, validation_sql);
 
-  if (!r || PQresultStatus(r) != PGRES_TUPLES_OK || PQntuples(r) != 1)
+  if (!r || PQresultStatus(r) != PGRES_TUPLES_OK)
     goto fail;
 
-  if (!strcmp(PQgetvalue(r, 0, 0), "t")) {
+  if (PQntuples(r) > 0) {
+    snprintf(detail, IMPORT_DETAIL_CAP, "%s", PQgetvalue(r, 0, 0));
     status = IMPORT_INVALID;
     goto fail;
   }
@@ -311,6 +276,7 @@ import_status_t import_dataset(db_t *db, const char *leads_csv,
 
   if (!strcmp(PQgetvalue(r, 0, 0), "t")) {
     status = IMPORT_CONFLICT;
+    snprintf(detail, IMPORT_DETAIL_CAP, "Lead ID already exists; existing history is preserved");
     goto fail;
   }
 
@@ -423,7 +389,19 @@ fail:
 
   PQclear(r);
 
-  command(c, "ROLLBACK");
+  if (command(c, "ROLLBACK")) {
+    /* A separate statement after rollback preserves rejected attempts.
+       A failure key never occupies the accepted dataset's fingerprint. */
+    const char *params[] = {status == IMPORT_CONFLICT ? "conflict" :
+                            status == IMPORT_INVALID ? "rejected" : "error", detail};
+    PGresult *log = PQexecParams(c,
+        "INSERT INTO import_log(import_key,filename,status,error_message) "
+        "VALUES('attempt:' || nextval(pg_get_serial_sequence('import_log','import_id')), "
+        "'CSV dataset',$1,$2)", 2, NULL, params, NULL, NULL, 0);
+    if (!log || PQresultStatus(log) != PGRES_COMMAND_OK)
+      fprintf(stderr, "[IMPORT LOG] %s", PQerrorMessage(c));
+    PQclear(log);
+  }
 
   return status;
 }

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int send_json(struct mg_connection *c, int status, const char *reason,
                      const char *body, const char *allow) {
@@ -408,6 +409,19 @@ static int update_lead(struct mg_connection *c, db_t *db,
   return rc;
 }
 
+static int get_lead(struct mg_connection *c, db_t *db, const char *id) {
+  PGresult *r = kanban_get(db, id);
+  int rc;
+  if (!r || PQresultStatus(r) != PGRES_TUPLES_OK)
+    rc = REPLY(c, 500, "Internal Server Error", "{\"error\":\"database query failed\"}");
+  else if (PQntuples(r) == 0)
+    rc = REPLY(c, 404, "Not Found", "{\"error\":\"lead not found\"}");
+  else
+    rc = REPLY(c, 200, "OK", PQgetvalue(r, 0, 0));
+  PQclear(r);
+  return rc;
+}
+
 static int leads(struct mg_connection *c, void *data) {
   db_t *db = data;
 
@@ -442,9 +456,11 @@ static int leads(struct mg_connection *c, void *data) {
 
   if (parse_lead_uri(req->local_uri, id, "")) {
 
+    if (!strcmp(req->request_method, "GET"))
+      return get_lead(c, db, id);
     if (strcmp(req->request_method, "PUT")) {
       return send_json(c, 405, "Method Not Allowed",
-                       "{\"error\":\"method not allowed\"}", "Allow: PUT\r\n");
+                       "{\"error\":\"method not allowed\"}", "Allow: GET, PUT\r\n");
     }
 
     return update_lead(c, db, req, id);
@@ -570,6 +586,15 @@ static int send_csv(struct mg_connection *c, PGresult *r,
 
   size_t length = (size_t)(p - csv);
 
+  char snapshot_header[96] = "";
+  if (!strcmp(filename, "snapshot_1c.csv")) {
+    time_t now = time(NULL);
+    struct tm *utc = gmtime(&now); /* one HTTP worker */
+    char stamp[32];
+    if (utc && strftime(stamp, sizeof stamp, "%Y-%m-%dT%H:%M:%SZ", utc))
+      snprintf(snapshot_header, sizeof snapshot_header,
+               "X-Snapshot-Generated-At: %s\r\n", stamp);
+  }
   mg_printf(c,
             "HTTP/1.1 200 OK\r\n"
             "Content-Type: text/csv; charset=utf-8\r\n"
@@ -577,8 +602,8 @@ static int send_csv(struct mg_connection *c, PGresult *r,
             "filename=\"%s\"\r\n"
             "Content-Length: %zu\r\n"
             "Connection: close\r\n"
-            "\r\n",
-            filename, length);
+            "%s\r\n",
+            filename, length, snapshot_header);
 
   mg_write(c, csv, length);
 
@@ -842,17 +867,21 @@ static int import_csv(struct mg_connection *c, void *data) {
   }
 
   int accepted = 0;
+  char detail[IMPORT_DETAIL_CAP];
 
-  import_status_t status =
-      import_dataset(db, upload.files[0].data, upload.files[1].data, &accepted);
+  import_status_t status = import_dataset(db, upload.files[0].data,
+      upload.files[1].data, &accepted, detail);
 
-  if (status == IMPORT_INVALID) {
-
-    rc = REPLY(c, 400, "Bad Request", "{\"error\":\"invalid CSV dataset\"}");
-
-  } else if (status == IMPORT_CONFLICT) {
-
-    rc = REPLY(c, 409, "Conflict", "{\"error\":\"lead ID already exists\"}");
+  if (status == IMPORT_INVALID || status == IMPORT_CONFLICT) {
+    cJSON *error = cJSON_CreateObject();
+    char *body = NULL;
+    if (error && cJSON_AddStringToObject(error, "error", detail))
+      body = cJSON_PrintUnformatted(error);
+    int code = status == IMPORT_INVALID ? 400 : 409;
+    rc = REPLY(c, code, code == 400 ? "Bad Request" : "Conflict",
+               body ? body : "{\"error\":\"CSV dataset rejected\"}");
+    cJSON_free(body);
+    cJSON_Delete(error);
 
   } else if (status == IMPORT_DUPLICATE) {
 

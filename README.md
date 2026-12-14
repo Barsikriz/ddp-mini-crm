@@ -122,6 +122,8 @@ psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
     -v ON_ERROR_STOP=1 -f db/migrations/001_init.sql
 psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
     -v ON_ERROR_STOP=1 -f db/migrations/002_frontend_compat.sql
+psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
+    -v ON_ERROR_STOP=1 -f db/migrations/003_final_acceptance.sql
 ```
 
 Ensure the required dictionaries are populated. The following commands are safe if these keys already exist:
@@ -190,6 +192,7 @@ Base URL: `http://127.0.0.1:8080`
 | --- | --- | --- |
 | GET | `/health` | Server health |
 | GET | `/api/leads` | List leads |
+| GET | `/api/leads/{id}` | Read a single lead (404 if absent) |
 | POST | `/api/leads` | Create a lead |
 | PUT | `/api/leads/{id}` | Replace editable lead fields |
 | PATCH | `/api/leads/{id}/stage` | Change the lead stage |
@@ -215,7 +218,7 @@ curl -i -X POST http://127.0.0.1:8080/api/leads \
     -d '{"name":"Demo Company","source":"site","owner_id":"1"}'
 ```
 
-Use the returned `lead_id` in a `PUT /api/leads/{id}` request with the same three fields to edit the card. Stage changes are not allowed through the card editing endpoint.
+The response includes the current `owner_id` (string or null). Use `GET /api/leads/{id}` to read it back. Use the returned `lead_id` in a `PUT /api/leads/{id}` request with the same three fields to edit the card. Stage changes are not allowed through the card editing endpoint.
 
 ### Lead lifecycle
 
@@ -303,7 +306,7 @@ The `history` part may be omitted only when every imported lead is in the `new` 
 
 Import uses PostgreSQL `COPY FROM STDIN` and temporary staging tables. Invalid datasets are rejected atomically; existing lead IDs cannot be overwritten. SHA-256 content fingerprints prevent repeat imports of identical files. Historical imports allow forward transitions only because the input format contains no rollback authorization or reason. The upload limit is 2 MiB.
 
-A successful import returns `accepted_count`, `rejected_count` and `duplicate`. The current frontend upload helper supports one file; the full two-file workflow is available through the API and command line.
+A successful import returns `accepted_count`, `rejected_count` and `duplicate`. Rejected datasets retain HTTP 400/409 and a diagnostic `error` string. After rollback, rejected attempts are logged in `import_log` with `status` and `error_message`; the count of rejected rows is not inferred for an atomically rejected dataset. Existing lead IDs are never overwritten. The current frontend upload helper supports one file; the full two-file workflow is available through the API and command line.
 
 ### Export reports
 
@@ -331,7 +334,7 @@ The local 1C configuration contains a lead directory (`Лиды`), an independen
 5. Open **Воронка продаж** and click **Сформировать**.
 6. Compare the report with `/api/reports/funnel` using the same snapshot data.
 
-The snapshot includes lead attributes, unique history IDs, UTC timestamps, actors and reasons. Re-importing updates existing directory entries and register records by their PostgreSQL IDs rather than duplicating them. Missing records are not deleted automatically. The 1C mirror is not an authoritative data store and the exchange is one-way.
+The snapshot response includes `X-Snapshot-Generated-At` (UTC export time); the CSV schema is unchanged. The snapshot includes lead attributes, unique history IDs, UTC timestamps, actors and reasons. Re-importing updates existing directory entries and register records by their PostgreSQL IDs rather than duplicating them. Missing records are not deleted automatically. The 1C mirror is not an authoritative data store and the exchange is one-way.
 
 If the backend runs on a separate machine, an SSH tunnel can expose the remote loopback endpoint to the local Windows client:
 
@@ -431,10 +434,15 @@ These are development measurements, not production throughput or embedded deploy
 
 ## Scope and limitations
 
-- Educational MVP; no real authentication, TLS termination or public deployment configuration.
+- Educational CRM for local deployment; no real authentication, TLS termination or public deployment configuration.
 - One HTTP worker and one persistent PostgreSQL connection; no connection pool or pagination.
 - CSV import and export operate on bounded in-memory payloads; the CSV serialization buffer is capped at 16 MiB.
 - The 1C mirror is refreshed manually from CSV and does not synchronize deletions or changes back to PostgreSQL.
 - The generated reference fixtures are project-owned synthetic data, not externally certified datasets.
 - Final frontend integration, including handling nullable KPI fields and the two-file import UI, is separate from the backend acceptance suite.
 - Resource optimization, large-scale load testing and single-board computer deployment are optional future experiments, not project acceptance requirements.
+
+
+## Final acceptance extension
+
+Migration `003_final_acceptance.sql` must be applied to existing databases before running the updated server. The extended acceptance suite adds CRUD, single-lead GET, role-denial checks, combined filters and NFR-01 timing (five HTTP requests per report on T1). Use `python3 acceptance.py --run --snapshot-out /tmp/T1_snapshot.csv` on a clean test database with source/status dictionaries and at least one synthetic manager. The snapshot is captured before test mutations. The earlier PASS results do not establish that the extended suite has passed; run it on the target system.

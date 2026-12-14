@@ -20,6 +20,7 @@ kanban_status_t kanban_move(db_t *db, const char *id, const char *stage,
                             const char *actor, const char *reason,
                             PGresult **out);
 
+PGresult *kanban_get(db_t *db, const char *id);
 PGresult *kanban_sources(db_t *db);
 PGresult *kanban_managers(db_t *db);
 

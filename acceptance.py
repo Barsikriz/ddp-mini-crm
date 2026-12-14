@@ -9,6 +9,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from urllib.request import Request, urlopen
+from urllib.parse import urlencode
+from time import perf_counter
 from urllib.error import HTTPError
 from uuid import uuid4
 
@@ -111,7 +113,7 @@ def compare(actual,expected,key):
             a=idx[exp[key]][k]
             assert a==v, f'{exp[key]} / {k}: {a!r} != {v!r}'
 
-def run(root,base,fixture):
+def run(root,base,fixture,snapshot_out=None):
     all_f, sources, filtered, dated, visits=fixture
     a=API(base); t1=root/'T1'; t2=root/'T2'; l=t1/'leads.csv'; h=t1/'lead_stages.csv'
     a.obj('/health'); assert a.obj('/api/leads')==[], 'Database must be empty; use ddp_crm_test, not demo DB.'
@@ -121,8 +123,13 @@ def run(root,base,fixture):
     r=a.upload(l,h); assert r['accepted_count']==0 and r['duplicate'],r
     assert len(a.obj('/api/leads'))==200
     print('PASS: duplicate import')
-    compare(a.obj('/api/reports/funnel'),all_f,'stage')
-    compare(a.obj('/api/reports/sources'),sources,'source')
+    for path, golden, key in [('/api/reports/funnel',all_f,'stage'),('/api/reports/sources',sources,'source')]:
+        elapsed=[]
+        for _ in range(5):
+            start=perf_counter(); actual=a.obj(path); elapsed.append(perf_counter()-start)
+            compare(actual,golden,key)
+        assert max(elapsed)<=2, f'NFR-01 {path}: {max(elapsed):.3f} s'
+        print(f'PASS: NFR-01 {path}: max {max(elapsed)*1000:.2f} ms (5 HTTP requests)')
     print('PASS: golden funnel / duration / sources')
     for source,f in filtered.items(): compare(a.obj('/api/reports/funnel?source='+source),f,'stage')
     compare(a.obj('/api/reports/funnel?dateFrom=2026-12-04'),dated,'stage')
@@ -133,12 +140,18 @@ def run(root,base,fixture):
     expected=Counter((lid,stage,sec,src) for lid,src,stage,sec in visits)
     assert Counter((int(r['lead_id']),r['stage'],Decimal(r['duration']) if r['duration'] else None,r['source']) for r in c)==expected
     assert Counter((r['lead_id'],r['stage'],r['duration'],r['source']) for r in j)==expected
-    snap=list(csv.DictReader(io.StringIO(a.call('/api/1c/snapshot').decode('utf-8'))))
+    snapshot=a.call('/api/1c/snapshot')
+    if snapshot_out:
+        snapshot_out.parent.mkdir(parents=True,exist_ok=True)
+        snapshot_out.write_bytes(snapshot)
+        print('T1 snapshot saved:',snapshot_out)
+    snap=list(csv.DictReader(io.StringIO(snapshot.decode('utf-8'))))
     assert len(snap)==560 and len({r['stage_id'] for r in snap})==560 and len({r['lead_id'] for r in snap})==200
     print('PASS: CSV / JSON export / snapshot (560)')
     for name in ['skip','source','date','missing','stage','early','conflict']:
-        a.upload(t2/f'{name}_leads.csv',t2/f'{name}_history.csv',409 if name=='conflict' else 400)
-        print('PASS: T2 '+name)
+        error=a.upload(t2/f'{name}_leads.csv',t2/f'{name}_history.csv',409 if name=='conflict' else 400)
+        assert error.get('error') and error['error']!='invalid CSV dataset',error
+        print('PASS: T2 '+name+': '+error['error'])
     a.upload(l,h,403,role='analyst')
     assert len(a.obj('/api/leads'))==200
     compare(a.obj('/api/reports/funnel'),all_f,'stage')
@@ -157,9 +170,52 @@ def run(root,base,fixture):
     assert all(x['left_at']==y['entered_at'] for x,y in zip(r,r[1:])) and not r[-1]['left_at']
     assert r[-2]['reason']=='test rollback' and r[-2]['changed_by']=='role:manager'
     print('PASS: FSM / audit / interval continuity')
+    # Separate CRUD/ACL cases run after all golden comparisons.
+    managers=a.obj('/api/managers'); assert managers, 'Seed at least one synthetic manager'
+    owner=managers[0]; owner_id=str(owner['manager_id'])
+    def mutate(path,method,role,body,expected):
+        headers={'Content-Type':'application/json'}
+        if role is not None: headers['X-User-Role']=role
+        return a.obj(path,expected,method=method,headers=headers,data=json.dumps(body).encode())
+    card={'name':'Acceptance synthetic lead','source':'site','owner_id':owner_id}
+    for role in ('analyst','unknown',None):
+        mutate('/api/leads','POST',role,card,403)
+    created=mutate('/api/leads','POST','manager',card,201)
+    lid=created['lead_id']; path=f'/api/leads/{lid}'
+    assert created['current_stage']=='new' and created['owner_id']==owner_id
+    assert a.obj(path)==created
+    updated={**card,'name':'Acceptance edited lead','source':'ads'}
+    for role in ('analyst','unknown',None):
+        mutate(path,'PUT',role,updated,403)
+        patch(lid,'qualified',403,role=role or '')
+    edited=mutate(path,'PUT','head',updated,200)
+    assert edited['name']==updated['name'] and edited['source']=='ads' and edited['owner_id']==owner_id
+    assert a.obj(path)==edited
+    mutate(path,'PUT','manager',{**updated,'current_stage':'won'},400)
+    mutate('/api/leads','POST','manager',{**card,'source':'unknown'},400)
+    mutate('/api/leads','POST','manager',{**card,'owner_id':'9223372036854775807'},400)
+    a.call('/api/leads/9007199254740991',404)
+    mutate('/api/leads/9007199254740991','PUT','manager',updated,404)
+    assert a.obj(path)==edited
+    q=urlencode({'source':'ads','manager':owner['name'],'dateFrom':edited['created_at'],'dateTo':edited['created_at']})
+    assert [r['lead_id'] for r in a.obj('/api/leads?'+q)]==[lid]
+    f={r['stage']:r for r in a.obj('/api/reports/funnel?'+q)}
+    assert f['new']['count']==1 and f['new']['reached_count']==1
+    assert sum(r['count'] for r in f.values())==1
+    assert len(a.obj('/api/reports/export?format=json&'+q))==1
+    patch(lid,'qualified',200,role='head')
+    patch(lid,'new',403,role='head',reason='denied')
+    patch(lid,'new',200,role='manager',reason='verified rollback')
+    assert a.obj(path)['current_stage']=='new'
+    for role in ('manager','head','analyst','unknown'):
+        a.upload(l,h,403,role=role)
+    # The admin compatibility role is deliberately retained for the existing UI.
+    admin=mutate('/api/leads','POST','admin',{**card,'name':'Admin synthetic lead'},201)
+    patch(admin['lead_id'],'qualified',200,role='admin')
+    print('PASS: POST / PUT / GET / 404 / invalid references / manager+source+date filters / ACL')
     print('ALL ACCEPTANCE CHECKS PASSED')
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser(); p.add_argument('--out',type=Path,default=Path('data/C03')); p.add_argument('--run',action='store_true'); p.add_argument('--url',default='http://127.0.0.1:8080'); args=p.parse_args()
+    p=argparse.ArgumentParser(); p.add_argument('--out',type=Path,default=Path('data/C03')); p.add_argument('--run',action='store_true'); p.add_argument('--url',default='http://127.0.0.1:8080'); p.add_argument('--snapshot-out',type=Path); args=p.parse_args()
     fixture=generate(args.out); print(f'Fixtures generated: {args.out} (200 leads, 560 history rows)')
-    if args.run: run(args.out,args.url,fixture)
+    if args.run: run(args.out,args.url,fixture,args.snapshot_out)
